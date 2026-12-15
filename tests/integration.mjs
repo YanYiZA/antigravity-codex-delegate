@@ -131,6 +131,7 @@ try {
   assert.equal(started.ok, true);
   assert.ok(started.brief.includes('README.md'));
   assert.ok(started.startup_md.includes('集成流式测试'));
+  assert.ok(!started.startup_md.includes('Worked for'));
   assert.ok(started.stream_cmd.includes('--mode=stream'));
 
   const streamOut = await runCommandString(started.stream_cmd);

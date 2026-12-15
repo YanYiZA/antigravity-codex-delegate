@@ -300,8 +300,6 @@ async function callTool(name, args = {}) {
       `- **任务简介**：${briefLine}`,
       `- **工作目录**：\`${started.job.cwd}\``,
       `- **结果文件**：\`${started.job.result_file}\``,
-      '',
-      '> 💡 点开上方 **`Worked for ... >`** 中的 **`Codex 实时输出`** 命令框，即可实时滚动查看过滤后的 Codex 可读步骤（与「Codex 任务」面板同口径）；等待期间不阻塞输入，有需要时可随时在此直接提问、取消或续聊。',
     ].join('\n');
     const payload = {
       ok: true,
