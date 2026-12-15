@@ -4,7 +4,7 @@
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Antigravity Plugin + Skill + MCP](https://img.shields.io/badge/Antigravity-Skill%20%2B%20MCP%20%2B%20Plugin-60a5fa.svg)](#)
 
-一套专为 **Google Antigravity** 打造的开源即插即用工具包，将 **`/codex` 协作模式 Skill**、**非阻塞 MCP Server** 与 **实时任务监控面板（MCP App）** 打包在一起，让你随时输入 `/codex` 开启**「主控只思考决策、Codex 全权干活」**工作流。
+将 **Google Antigravity** 作为规划与决策中枢，把代码调研、多文件修改与测试验证异步委派给本地 **OpenAI Codex CLI** 执行。主控保持上下文干净且对话全程不阻塞，通过 `/codex` 启用该协作流，并可在子助手或侧栏「Codex 任务」面板实时查看进度。
 
 ---
 
