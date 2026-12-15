@@ -96,7 +96,7 @@ const TOOLS = [
     name: 'codex_dashboard',
     title: 'Codex 任务面板',
     description:
-      '打开或刷新 Codex 后台任务实时监控面板（支持侧栏辅助面板与左侧全页视图），查看任务状态、事件流、结果预览或中止任务。',
+      '打开或刷新 Codex 后台任务实时监控面板（右侧侧栏辅助面板），查看任务状态、事件流、结果预览或中止任务。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -119,7 +119,6 @@ const TOOLS = [
       'com.google.antigravity/ui': {
         entrypoints: [
           { type: 'aux_pane', title: 'Codex 任务' },
-          { type: 'global', title: 'Codex 任务' },
         ],
       },
     },
