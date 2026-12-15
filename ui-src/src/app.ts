@@ -137,7 +137,10 @@ const state: {
 };
 
 let pollTimer: number | null = null;
-let lastRenderSignature = '';
+let lastMainSignature = '';
+let lastSettingsSignature = '';
+let settingsRevision = 0;
+let shellMounted = false;
 const root = document.getElementById('app')!;
 
 function formatDuration(sec: number): string {
@@ -262,7 +265,11 @@ function restoreScrollState(snapshot: ScrollSnapshot) {
   window.scrollTo(snapshot.winX, snapshot.winY);
 }
 
-function buildRenderSignature(): string {
+function bumpSettings() {
+  settingsRevision += 1;
+}
+
+function buildMainSignature(): string {
   const expandedSnap = Array.from(state.expandedLogs.entries()).map(([id, d]) => ({
     id,
     loading: d.loading,
@@ -279,9 +286,7 @@ function buildRenderSignature(): string {
     autoRefresh: state.autoRefresh,
     readableOnly: state.readableOnly,
     showSettings: state.showSettings,
-    savingSettings: state.savingSettings,
-    config: state.config,
-    configDraft: state.showSettings ? state.configDraft : null,
+    defaultModel: state.config.default_model,
     loading: state.loading,
     notice: state.notice,
     cancelling: Array.from(state.cancelling),
@@ -294,6 +299,14 @@ function buildRenderSignature(): string {
       readable: j.readable_summary || '',
     })),
     expandedSnap,
+  });
+}
+
+function buildSettingsSignature(): string {
+  return JSON.stringify({
+    showSettings: state.showSettings,
+    savingSettings: state.savingSettings,
+    settingsRevision,
   });
 }
 
@@ -322,6 +335,7 @@ function applyConfig(cfg: unknown) {
   };
   if (!state.showSettings) {
     state.configDraft = structuredClone(state.config);
+    bumpSettings();
   }
 }
 
@@ -482,6 +496,7 @@ async function handleSaveSettings() {
   }
 
   state.savingSettings = true;
+  bumpSettings();
   render(true);
   try {
     const res = await app.callServerTool({
@@ -499,11 +514,13 @@ async function handleSaveSettings() {
       state.configDraft = structuredClone(state.config);
     }
     state.showSettings = false;
+    bumpSettings();
     showNotice(`已保存默认模型设置: ${state.config.default_model}`);
   } catch (err) {
     showNotice(`保存设置失败: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     state.savingSettings = false;
+    bumpSettings();
     render(true);
   }
 }
@@ -529,6 +546,12 @@ function syncDraftFromDom() {
       const id = row.querySelector<HTMLInputElement>('[data-m-field="id"]')?.value ?? '';
       const tier = row.querySelector<HTMLInputElement>('[data-m-field="tier"]')?.value ?? '';
       const hint = row.querySelector<HTMLInputElement>('[data-m-field="hint"]')?.value ?? '';
+      const isDefault = id.trim().length > 0 && id.trim() === state.configDraft.default_model.trim();
+      const btn = row.querySelector<HTMLButtonElement>('[data-action="set-default-model"]');
+      if (btn) {
+        btn.classList.toggle('btn-active', isDefault);
+        btn.textContent = isDefault ? '默认' : '设为默认';
+      }
       nextModels.push({ id, tier, hint });
     }
     state.configDraft.models = nextModels;
@@ -773,12 +796,37 @@ function renderCard(job: CodexJob): string {
   `;
 }
 
+function ensureShell() {
+  if (shellMounted) return;
+  shellMounted = true;
+  root.innerHTML = `
+    <div class="shell">
+      <header class="topbar" data-slot="topbar"></header>
+      <div data-slot="settings"></div>
+      <nav class="filters" data-slot="filters"></nav>
+      <div data-slot="notice"></div>
+      <main class="list" data-slot="list"></main>
+    </div>
+  `;
+}
+
 function render(force = false) {
-  const sig = buildRenderSignature();
-  if (!force && sig === lastRenderSignature) {
+  ensureShell();
+
+  const settingsSig = buildSettingsSignature();
+  if (settingsSig !== lastSettingsSignature) {
+    lastSettingsSignature = settingsSig;
+    const settingsSlot = root.querySelector<HTMLElement>('[data-slot="settings"]');
+    if (settingsSlot) {
+      settingsSlot.innerHTML = renderSettingsPanel();
+    }
+  }
+
+  const mainSig = buildMainSignature();
+  if (!force && mainSig === lastMainSignature) {
     return;
   }
-  lastRenderSignature = sig;
+  lastMainSignature = mainSig;
 
   const snapshot = captureScrollState();
   const { counts, jobs } = state.payload;
@@ -789,56 +837,58 @@ function render(force = false) {
     { key: 'failed', label: '失败/中止', count: counts.failed },
   ];
 
-  root.innerHTML = `
-    <div class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <h1>Codex 任务</h1>
-          <span class="sub">${counts.running > 0 ? `${counts.running} 个运行中` : `默认 ${escapeHtml(state.config.default_model)}`}</span>
-        </div>
-        <div class="toolbar">
-          <button class="btn ${state.showSettings ? 'btn-active' : ''}" data-action="toggle-settings">⚙ 设置</button>
-          <button class="btn ${state.readableOnly ? 'btn-active' : ''}" data-action="toggle-readable" title="默认仅显示思考、进度说明、文件变更等人类可读动态">
-            ${state.readableOnly ? '动态: 仅可读' : '动态: 全部'}
-          </button>
-          <button class="btn ${state.autoRefresh ? 'btn-active' : ''}" data-action="toggle-auto">
-            ${state.autoRefresh ? '自动刷新: 开' : '自动刷新: 关'}
-          </button>
-          <button class="btn" data-action="refresh">刷新</button>
-          ${
-            counts.done + counts.failed > 0
-              ? '<button class="btn" data-action="clear">清理历史</button>'
-              : ''
-          }
-        </div>
-      </header>
+  const topbarSlot = root.querySelector<HTMLElement>('[data-slot="topbar"]');
+  const filtersSlot = root.querySelector<HTMLElement>('[data-slot="filters"]');
+  const noticeSlot = root.querySelector<HTMLElement>('[data-slot="notice"]');
+  const listSlot = root.querySelector<HTMLElement>('[data-slot="list"]');
 
-      ${renderSettingsPanel()}
+  if (topbarSlot) {
+    topbarSlot.innerHTML = `
+      <div class="brand">
+        <h1>Codex 任务</h1>
+        <span class="sub">${counts.running > 0 ? `${counts.running} 个运行中` : `默认 ${escapeHtml(state.config.default_model)}`}</span>
+      </div>
+      <div class="toolbar">
+        <button class="btn ${state.showSettings ? 'btn-active' : ''}" data-action="toggle-settings">⚙ 设置</button>
+        <button class="btn ${state.readableOnly ? 'btn-active' : ''}" data-action="toggle-readable" title="默认仅显示思考、进度说明、文件变更等人类可读动态">
+          ${state.readableOnly ? '动态: 仅可读' : '动态: 全部'}
+        </button>
+        <button class="btn ${state.autoRefresh ? 'btn-active' : ''}" data-action="toggle-auto">
+          ${state.autoRefresh ? '自动刷新: 开' : '自动刷新: 关'}
+        </button>
+        <button class="btn" data-action="refresh">刷新</button>
+        ${
+          counts.done + counts.failed > 0
+            ? '<button class="btn" data-action="clear">清理历史</button>'
+            : ''
+        }
+      </div>
+    `;
+  }
 
-      <nav class="filters">
-        ${filterButtons
-          .map(
-            (b) => `
+  if (filtersSlot) {
+    filtersSlot.innerHTML = filterButtons
+      .map(
+        (b) => `
           <button class="filter-pill ${state.filter === b.key ? 'active' : ''}" data-action="filter" data-status="${b.key}">
             ${b.label} <span class="pill-count">${b.count}</span>
           </button>`,
-          )
-          .join('')}
-      </nav>
+      )
+      .join('');
+  }
 
-      ${state.notice ? `<div class="notice">${escapeHtml(state.notice)}</div>` : ''}
+  if (noticeSlot) {
+    noticeSlot.innerHTML = state.notice ? `<div class="notice">${escapeHtml(state.notice)}</div>` : '';
+  }
 
-      <main class="list">
-        ${
-          state.loading && jobs.length === 0
-            ? '<div class="empty">正在连接 Codex 任务服务...</div>'
-            : jobs.length === 0
-              ? '<div class="empty">暂无符合条件的 Codex 任务。主控委派调研或实施任务后，此处会实时显示执行进度。</div>'
-              : jobs.map(renderCard).join('')
-        }
-      </main>
-    </div>
-  `;
+  if (listSlot) {
+    listSlot.innerHTML =
+      state.loading && jobs.length === 0
+        ? '<div class="empty">正在连接 Codex 任务服务...</div>'
+        : jobs.length === 0
+          ? '<div class="empty">暂无符合条件的 Codex 任务。主控委派调研或实施任务后，此处会实时显示执行进度。</div>'
+          : jobs.map(renderCard).join('');
+  }
 
   restoreScrollState(snapshot);
 }
@@ -853,6 +903,20 @@ root.addEventListener(
   },
   true,
 );
+
+root.addEventListener('input', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('[data-slot="settings"]')) {
+    syncDraftFromDom();
+  }
+});
+
+root.addEventListener('change', (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (target?.closest('[data-slot="settings"]')) {
+    syncDraftFromDom();
+  }
+});
 
 root.addEventListener('click', (ev) => {
   const linkEl = (ev.target as HTMLElement | null)?.closest<HTMLAnchorElement>('a[data-open-file], a[data-open-url]');
@@ -880,12 +944,14 @@ root.addEventListener('click', (ev) => {
     } else {
       state.showSettings = false;
     }
+    bumpSettings();
     render(true);
     return;
   }
   if (action === 'add-model') {
     syncDraftFromDom();
     state.configDraft.models.push({ id: '', tier: '常规', hint: '' });
+    bumpSettings();
     render(true);
     return;
   }
@@ -894,6 +960,7 @@ root.addEventListener('click', (ev) => {
     const idx = Number(target.dataset.idx);
     if (Number.isInteger(idx) && state.configDraft.models.length > 1) {
       state.configDraft.models.splice(idx, 1);
+      bumpSettings();
       render(true);
     }
     return;
@@ -904,6 +971,7 @@ root.addEventListener('click', (ev) => {
     const chosen = state.configDraft.models[idx];
     if (chosen && chosen.id.trim()) {
       state.configDraft.default_model = chosen.id.trim();
+      bumpSettings();
       render(true);
     }
     return;

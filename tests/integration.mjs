@@ -108,12 +108,30 @@ try {
 
   const uiRes = await rpc('resources/read', { uri: 'ui://codex-delegate/dashboard.html' });
   assert.ok(uiRes.contents[0].text.includes('<!doctype html>'));
+  assert.ok(uiRes.contents[0].text.includes('data-slot="settings"'));
 
   const cfgRes = await rpc('tools/call', { name: 'codex_get_config', arguments: {} });
   const cfg = JSON.parse(cfgRes.content[0].text);
   assert.ok(cfg.default_model);
   assert.ok(Array.isArray(cfg.models) && cfg.models.length >= 1);
-  console.log('[PASS] MCP protocol, tools, UI resource, and default config');
+
+  const saveCfgRes = await rpc('tools/call', {
+    name: 'codex_save_config',
+    arguments: {
+      default_model: 'gpt-6.2-sol',
+      default_sandbox: 'read-only',
+      default_timeout_sec: 1200,
+      models: [
+        { id: 'gpt-6.2-sol', tier: '主力', hint: '复杂任务' },
+        { id: 'gpt-6-luna', tier: '轻量', hint: '快速调研' },
+      ],
+    },
+  });
+  const savedCfg = JSON.parse(saveCfgRes.content[0].text);
+  assert.equal(savedCfg.ok, true);
+  assert.equal(savedCfg.config.default_model, 'gpt-6.2-sol');
+  assert.equal(savedCfg.config.models.length, 2);
+  console.log('[PASS] MCP protocol, tools, UI resource, and config save');
 
   // 2. codex_start_file + brief auto-extract + stream_cmd filtering
   const startRes = await rpc('tools/call', {
