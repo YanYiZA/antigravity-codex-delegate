@@ -1,0 +1,12 @@
+{
+  "name": "codex-delegate",
+  "displayName": "Codex Delegate",
+  "version": "1.0.0",
+  "description": "异步委派本地 OpenAI Codex CLI 执行深度调研、代码检索与实施测试，通过 /codex 协作模式、轻量流式子助手与侧栏实时面板保持主控上下文干净且全程不阻塞。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/codex 调研当前仓库的核心架构与测试入口，并汇总关键文件路径",
+    "打开 Codex 任务监控面板",
+    "查看当前正在运行的 Codex 后台任务进度"
+  ]
+}

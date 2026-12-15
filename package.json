@@ -1,0 +1,23 @@
+{
+  "name": "antigravity-codex-delegate",
+  "version": "1.0.0",
+  "description": "Plug-and-play Antigravity /codex skill, MCP server, and live task dashboard for non-blocking OpenAI Codex CLI delegation.",
+  "type": "module",
+  "scripts": {
+    "build:ui": "node ui-src/build.mjs plugin/ui/dashboard.html",
+    "test": "node tests/integration.mjs",
+    "install:agy": "node scripts/install.mjs",
+    "uninstall:agy": "node scripts/install.mjs --uninstall"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "license": "MIT"
+}
