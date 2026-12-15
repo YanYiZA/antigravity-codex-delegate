@@ -135,6 +135,9 @@ html, body {
 .card.status-failed, .card.status-timeout {
   border-color: var(--color-border-danger, rgba(239,68,68,0.45));
 }
+.card.status-stalled {
+  border-color: var(--color-border-warning, rgba(245,158,11,0.5));
+}
 .card-head {
   display: flex;
   align-items: center;
@@ -181,7 +184,7 @@ html, body {
   background: var(--color-background-danger, rgba(239,68,68,0.16));
   color: var(--color-text-danger, #f87171);
 }
-.badge-cancelled {
+.badge-cancelled, .badge-stalled {
   background: var(--color-background-warning, rgba(245,158,11,0.16));
   color: var(--color-text-warning, #fbbf24);
 }

@@ -5,6 +5,10 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const ANSI_REGEX = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 const DEFAULT_TIMEOUT_SEC = 1800;
+const BILLING_ERROR_REGEX =
+  /insufficient_quota|exceeded your current quota|billing_hard_limit|payment required|credit balance|out of credits|quota exceeded|余额不足|欠费|\b402\b/i;
+const RETRY_SIGNAL_REGEX =
+  /\b503\b|\b502\b|\b504\b|\b429\b|overloaded|reconnecting|rate.?limit|stream disconnected|upstream/i;
 
 export function resolveCodexBin() {
   const envBin = String(process.env.CODEX_BIN || '').trim();
@@ -76,6 +80,13 @@ function truncate(str, maxLen = 160, preserveNewlines = false) {
 function isIgnorableConfigWarning(msg) {
   const text = String(msg || '');
   return /ignoring \d+ unrecognized configuration setting/i.test(text);
+}
+
+function classifyFailureKind(rawErr) {
+  const text = String(rawErr || '');
+  if (BILLING_ERROR_REGEX.test(text)) return 'billing_exhausted';
+  if (RETRY_SIGNAL_REGEX.test(text)) return 'relay_overloaded';
+  return 'error';
 }
 
 export function simplifyCommand(rawCmd) {
@@ -194,6 +205,10 @@ export function startCodexFromFile(store, params, configStore = null) {
   const fallbackModel = (cfg && cfg.default_model) || 'auto';
   const fallbackSandbox = (cfg && cfg.default_sandbox) || 'read-only';
   const fallbackTimeout = (cfg && cfg.default_timeout_sec) || DEFAULT_TIMEOUT_SEC;
+  const stallThreshold =
+    cfg && Number.isFinite(Number(cfg.stall_score_threshold))
+      ? Number(cfg.stall_score_threshold)
+      : 30;
 
   const cwd = path.resolve(String(params.cwd || ''));
   const promptFile = path.resolve(String(params.prompt_file || ''));
@@ -264,11 +279,25 @@ export function startCodexFromFile(store, params, configStore = null) {
   const completion = new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
+    let stalled = false;
+    let stallReason = '';
+    let billingDetected = false;
     let stdoutBuf = '';
     let stderrBuf = '';
     const stderrLines = [];
     const errorMessages = [];
     let lastAgentMessage = '';
+
+    let healthScore = 100;
+    let lastPersistedScore = 100;
+    let reconnectCount = 0;
+    let lastRetryPenaltyAtMs = 0;
+    let lastWorkAtMs = Date.now();
+    let activeTurnStartedMs = null;
+    let firstItemInTurnMs = null;
+    let turnTimerPenalized = 0;
+    let lastHealthReason = null;
+    let warnedLowHealth = false;
 
     const child = spawn(spawnExec, spawnArgs, {
       cwd,
@@ -279,6 +308,97 @@ export function startCodexFromFile(store, params, configStore = null) {
     });
 
     store.registerProcess(job.job_id, child);
+
+    const triggerStallPause = (reason) => {
+      if (settled || stalled || billingDetected) return;
+      stalled = true;
+      stallReason = reason || lastHealthReason || '持续响应缓慢';
+      const scoreInt = Math.round(healthScore);
+      store.updateJob(job.job_id, {
+        status: 'stalled',
+        health_score: scoreInt,
+        reconnect_count: reconnectCount,
+        last_health_reason: stallReason,
+        failure_kind: 'slow_or_stalled',
+        summary: `响应缓慢已暂停（健康度 ${scoreInt} 分）`,
+        error: `模型 ${model} 响应缓慢/卡顿（健康度 ${scoreInt} 分：${stallReason}），已自动暂停`,
+      });
+      store.appendEvent(
+        job.job_id,
+        'error',
+        `⏸️ 模型健康度降至 ${scoreInt} 分（${stallReason}），已自动暂停并通知主控切换模型`,
+        false,
+      );
+      store.appendRawLog(
+        job.job_id,
+        `STALL_PAUSE score=${scoreInt} reconnects=${reconnectCount} reason=${stallReason}`,
+      );
+      killProcessTree(child.pid);
+    };
+
+    const applyHealthDelta = (delta, reason = null) => {
+      if (settled || stalled || timedOut) return;
+      healthScore = Math.max(0, Math.min(100, healthScore + delta));
+      const nextRounded = Math.round(healthScore);
+      if (delta < 0 && reason) {
+        lastHealthReason = reason;
+      }
+
+      if (
+        stallThreshold > 0 &&
+        !warnedLowHealth &&
+        delta < 0 &&
+        nextRounded >= stallThreshold &&
+        nextRounded <= Math.min(55, stallThreshold + 25)
+      ) {
+        warnedLowHealth = true;
+        store.appendEvent(
+          job.job_id,
+          'error',
+          `⚠️ 模型响应较慢，健康度降至 ${nextRounded} 分（${reason || '响应偏慢'}），低于 ${stallThreshold} 分将自动暂停并建议切换模型`,
+          false,
+        );
+      }
+
+      if (
+        Math.abs(nextRounded - lastPersistedScore) >= 5 ||
+        delta <= -10 ||
+        (stallThreshold > 0 && healthScore < stallThreshold)
+      ) {
+        lastPersistedScore = nextRounded;
+        store.updateJob(job.job_id, {
+          health_score: nextRounded,
+          reconnect_count: reconnectCount,
+          last_health_reason: lastHealthReason,
+        });
+      }
+
+      if (stallThreshold > 0 && !billingDetected && healthScore < stallThreshold) {
+        triggerStallPause(reason);
+      }
+    };
+
+    const recordRetryPenalty = (label) => {
+      const now = Date.now();
+      if (now - lastRetryPenaltyAtMs < 1200) return;
+      lastRetryPenaltyAtMs = now;
+      reconnectCount += 1;
+      applyHealthDelta(-25, `${label}（累计 ${reconnectCount} 次）`);
+    };
+
+    const healthTimer = setInterval(() => {
+      if (settled || stalled || timedOut || billingDetected) return;
+      const noWorkSec = (Date.now() - lastWorkAtMs) / 1000;
+      if (noWorkSec <= 25) return;
+      const penalty = noWorkSec > 75 ? 5 : 2.5;
+      if (activeTurnStartedMs) turnTimerPenalized += penalty;
+      const stageTag =
+        activeTurnStartedMs && !firstItemInTurnMs ? '首字等待中' : '无实质进展';
+      applyHealthDelta(-penalty, `连续 ${Math.round(noWorkSec)}s ${stageTag}`);
+    }, 5000);
+    if (typeof healthTimer.unref === 'function') {
+      healthTimer.unref();
+    }
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -306,6 +426,9 @@ export function startCodexFromFile(store, params, configStore = null) {
       }
 
       if (evt.type === 'turn.started') {
+        activeTurnStartedMs = Date.now();
+        firstItemInTurnMs = null;
+        turnTimerPenalized = 0;
         store.appendEvent(job.job_id, 'turn', 'Codex 开始推理与执行');
         return;
       }
@@ -314,8 +437,49 @@ export function startCodexFromFile(store, params, configStore = null) {
         const phase = evt.type === 'item.started' ? 'started' : 'completed';
         const info = summarizeItem(evt.item, phase);
         if (info) {
+          if (!info.errorText && activeTurnStartedMs && !firstItemInTurnMs) {
+            firstItemInTurnMs = Date.now();
+            const ttftSec = (firstItemInTurnMs - activeTurnStartedMs) / 1000;
+            if (ttftSec > 25) {
+              const targetPenalty = Math.min(25, (ttftSec - 25) * 0.5);
+              const extraPenalty = Math.max(0, targetPenalty - turnTimerPenalized);
+              if (extraPenalty > 0) {
+                turnTimerPenalized += extraPenalty;
+                applyHealthDelta(-extraPenalty, `首字耗时 ${Math.round(ttftSec)}s`);
+              } else {
+                lastHealthReason = `首字耗时 ${Math.round(ttftSec)}s`;
+              }
+            }
+          }
           if (info.fullMessage) lastAgentMessage = info.fullMessage;
-          if (info.errorText) errorMessages.push(info.errorText);
+          if (info.errorText) {
+            errorMessages.push(info.errorText);
+            if (BILLING_ERROR_REGEX.test(info.errorText)) {
+              billingDetected = true;
+              store.updateJob(job.job_id, {
+                failure_kind: 'billing_exhausted',
+                summary: '账户欠费/额度不足，已停止',
+              });
+            } else if (RETRY_SIGNAL_REGEX.test(info.errorText)) {
+              recordRetryPenalty('中转站 503/重连波动');
+            } else {
+              applyHealthDelta(-15, truncate(info.errorText, 80));
+            }
+          } else if (info.kind === 'file' || info.kind === 'message') {
+            lastWorkAtMs = Date.now();
+            applyHealthDelta(15, null);
+          } else if (
+            info.kind === 'progress' ||
+            info.kind === 'search' ||
+            info.kind === 'tool' ||
+            info.kind === 'command'
+          ) {
+            lastWorkAtMs = Date.now();
+            applyHealthDelta(phase === 'completed' ? 10 : 5, null);
+          } else if (info.kind === 'reasoning') {
+            applyHealthDelta(4, null);
+          }
+
           store.appendEvent(
             job.job_id,
             info.kind,
@@ -328,17 +492,53 @@ export function startCodexFromFile(store, params, configStore = null) {
       }
 
       if (evt.type === 'turn.completed') {
+        const turnSec = activeTurnStartedMs ? (Date.now() - activeTurnStartedMs) / 1000 : 0;
+        activeTurnStartedMs = null;
+        firstItemInTurnMs = null;
+        turnTimerPenalized = 0;
+        lastWorkAtMs = Date.now();
         if (evt.usage) {
           store.updateJob(job.job_id, { usage: evt.usage });
         }
         store.appendEvent(job.job_id, 'info', '回合完成');
+        const outTokens = Number(evt.usage?.output_tokens || 0);
+        const tps = outTokens > 0 && turnSec >= 15 ? outTokens / turnSec : null;
+        if (tps !== null && tps <= 3) {
+          applyHealthDelta(
+            -25,
+            `单条耗时 ${Math.round(turnSec)}s，生成速率仅 ${tps.toFixed(1)} t/s`,
+          );
+        } else if (tps !== null && tps < 8 && turnSec > 35) {
+          applyHealthDelta(
+            -15,
+            `单条耗时 ${Math.round(turnSec)}s，速率偏低 (${tps.toFixed(1)} t/s)`,
+          );
+        } else if (turnSec > 60) {
+          applyHealthDelta(-12, `单条耗时过长 (${Math.round(turnSec)}s)`);
+        } else {
+          applyHealthDelta(15, null);
+        }
         return;
       }
 
       if (evt.type === 'turn.failed') {
+        activeTurnStartedMs = null;
+        firstItemInTurnMs = null;
+        turnTimerPenalized = 0;
         const msg = (evt.error && evt.error.message) || evt.message || 'Codex 回合执行失败';
         errorMessages.push(msg);
         store.appendEvent(job.job_id, 'error', truncate(msg, 180));
+        if (BILLING_ERROR_REGEX.test(msg)) {
+          billingDetected = true;
+          store.updateJob(job.job_id, {
+            failure_kind: 'billing_exhausted',
+            summary: '账户欠费/额度不足，已停止',
+          });
+        } else if (RETRY_SIGNAL_REGEX.test(msg)) {
+          recordRetryPenalty('回合遭遇 503/重连失败');
+        } else {
+          applyHealthDelta(-20, truncate(msg, 80));
+        }
         return;
       }
 
@@ -346,6 +546,17 @@ export function startCodexFromFile(store, params, configStore = null) {
         const msg = evt.message || (evt.error && evt.error.message) || line;
         errorMessages.push(msg);
         store.appendEvent(job.job_id, 'error', truncate(msg, 180));
+        if (BILLING_ERROR_REGEX.test(msg)) {
+          billingDetected = true;
+          store.updateJob(job.job_id, {
+            failure_kind: 'billing_exhausted',
+            summary: '账户欠费/额度不足，已停止',
+          });
+        } else if (RETRY_SIGNAL_REGEX.test(msg)) {
+          recordRetryPenalty('接口波动/重连');
+        } else {
+          applyHealthDelta(-15, truncate(msg, 80));
+        }
       }
     };
 
@@ -355,6 +566,15 @@ export function startCodexFromFile(store, params, configStore = null) {
       store.appendRawLog(job.job_id, `[stderr] ${clean}`);
       stderrLines.push(clean);
       if (stderrLines.length > 40) stderrLines.shift();
+      if (BILLING_ERROR_REGEX.test(clean)) {
+        billingDetected = true;
+        store.updateJob(job.job_id, {
+          failure_kind: 'billing_exhausted',
+          summary: '账户欠费/额度不足，已停止',
+        });
+      } else if (RETRY_SIGNAL_REGEX.test(clean)) {
+        recordRetryPenalty('stderr 503/重连波动');
+      }
     };
 
     child.stdout.setEncoding('utf8');
@@ -383,6 +603,7 @@ export function startCodexFromFile(store, params, configStore = null) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearInterval(healthTimer);
       store.unregisterProcess(job.job_id);
 
       if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
@@ -391,6 +612,37 @@ export function startCodexFromFile(store, params, configStore = null) {
       const current = store.getJob(job.job_id);
       const wasCancelled = current && current.status === 'cancelled';
       const finishedAt = new Date().toISOString();
+      const scoreInt = Math.round(healthScore);
+
+      if (stalled) {
+        const errMsg = `模型 ${model} 响应缓慢/卡顿（健康度 ${scoreInt} 分：${stallReason}），已自动暂停`;
+        const updated = store.updateJob(job.job_id, {
+          status: 'stalled',
+          finished_at: finishedAt,
+          exit_code: exitCode,
+          health_score: scoreInt,
+          reconnect_count: reconnectCount,
+          last_health_reason: stallReason,
+          failure_kind: 'slow_or_stalled',
+          error: errMsg,
+          summary: `响应缓慢已暂停（健康度 ${scoreInt} 分）`,
+        });
+        resolve({
+          ok: false,
+          stalled: true,
+          failure_kind: 'slow_or_stalled',
+          job_id: job.job_id,
+          model,
+          thread_id: updated.thread_id,
+          health_score: scoreInt,
+          reconnect_count: reconnectCount,
+          exit_code: exitCode,
+          error: errMsg,
+          log_file: job.log_file,
+          elapsed_sec: updated.elapsed_sec,
+        });
+        return;
+      }
 
       if (spawnErr) {
         const errMsg = `启动 Codex 失败: ${spawnErr.message}`;
@@ -398,12 +650,16 @@ export function startCodexFromFile(store, params, configStore = null) {
           status: 'failed',
           finished_at: finishedAt,
           exit_code: -1,
+          failure_kind: 'error',
           error: errMsg,
           summary: truncate(errMsg, 140),
         });
         resolve({
           ok: false,
+          stalled: false,
+          failure_kind: 'error',
           job_id: job.job_id,
+          model,
           exit_code: -1,
           error: errMsg,
           log_file: job.log_file,
@@ -417,12 +673,16 @@ export function startCodexFromFile(store, params, configStore = null) {
           status: 'cancelled',
           finished_at: finishedAt,
           exit_code: exitCode,
+          failure_kind: 'cancelled',
           error: '任务已被手动中止',
           summary: '已手动中止',
         });
         resolve({
           ok: false,
+          stalled: false,
+          failure_kind: 'cancelled',
           job_id: job.job_id,
+          model,
           exit_code: exitCode,
           error: '任务已被手动中止',
           log_file: job.log_file,
@@ -437,12 +697,16 @@ export function startCodexFromFile(store, params, configStore = null) {
           status: 'timeout',
           finished_at: finishedAt,
           exit_code: exitCode,
+          failure_kind: 'timeout',
           error: errMsg,
           summary: errMsg,
         });
         resolve({
           ok: false,
+          stalled: false,
+          failure_kind: 'timeout',
           job_id: job.job_id,
+          model,
           exit_code: exitCode,
           error: errMsg,
           log_file: job.log_file,
@@ -451,7 +715,7 @@ export function startCodexFromFile(store, params, configStore = null) {
         return;
       }
 
-      if (exitCode === 0) {
+      if (exitCode === 0 && !billingDetected) {
         let finalText = '';
         if (fs.existsSync(resultFile)) {
           finalText = fs.readFileSync(resultFile, 'utf8');
@@ -465,6 +729,8 @@ export function startCodexFromFile(store, params, configStore = null) {
           status: 'done',
           finished_at: finishedAt,
           exit_code: 0,
+          health_score: scoreInt,
+          reconnect_count: reconnectCount,
           summary: '任务已完成',
         });
         resolve({
@@ -481,17 +747,27 @@ export function startCodexFromFile(store, params, configStore = null) {
         errorMessages.length > 0
           ? errorMessages.join(' | ')
           : stderrLines.slice(-8).join('\n') || `Codex 异常退出，退出码 ${exitCode}`;
+      const failureKind = billingDetected ? 'billing_exhausted' : classifyFailureKind(rawErr);
 
       const updated = store.updateJob(job.job_id, {
         status: 'failed',
         finished_at: finishedAt,
         exit_code: exitCode,
+        health_score: scoreInt,
+        reconnect_count: reconnectCount,
+        failure_kind: failureKind,
         error: rawErr,
-        summary: `失败: ${truncate(rawErr, 120)}`,
+        summary:
+          failureKind === 'billing_exhausted'
+            ? '账户欠费/额度不足，已停止'
+            : `失败: ${truncate(rawErr, 120)}`,
       });
       resolve({
         ok: false,
+        stalled: false,
+        failure_kind: failureKind,
         job_id: job.job_id,
+        model,
         exit_code: exitCode,
         error: rawErr,
         log_file: job.log_file,

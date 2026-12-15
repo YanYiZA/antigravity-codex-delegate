@@ -126,6 +126,10 @@ export class JobStore {
       elapsed_sec: 0,
       exit_code: null,
       error: null,
+      failure_kind: null,
+      health_score: 100,
+      reconnect_count: 0,
+      last_health_reason: null,
       summary: '正在启动 Codex...',
       readable_summary: '',
       result_preview: '',
@@ -285,6 +289,10 @@ export class JobStore {
       elapsed_sec: job.elapsed_sec,
       exit_code: job.exit_code,
       error: job.error,
+      failure_kind: job.failure_kind || null,
+      health_score: typeof job.health_score === 'number' ? job.health_score : 100,
+      reconnect_count: job.reconnect_count || 0,
+      last_health_reason: job.last_health_reason || null,
       summary: job.summary,
       readable_summary: readableSummary,
       usage: job.usage,
@@ -302,7 +310,12 @@ export class JobStore {
         ? all
         : all.filter((j) => {
             if (status === 'failed') {
-              return j.status === 'failed' || j.status === 'timeout' || j.status === 'cancelled';
+              return (
+                j.status === 'failed' ||
+                j.status === 'stalled' ||
+                j.status === 'timeout' ||
+                j.status === 'cancelled'
+              );
             }
             return j.status === status;
           });
@@ -314,7 +327,11 @@ export class JobStore {
         running: all.filter((j) => j.status === 'running').length,
         done: all.filter((j) => j.status === 'done').length,
         failed: all.filter(
-          (j) => j.status === 'failed' || j.status === 'timeout' || j.status === 'cancelled',
+          (j) =>
+            j.status === 'failed' ||
+            j.status === 'stalled' ||
+            j.status === 'timeout' ||
+            j.status === 'cancelled',
         ).length,
       },
       jobs: filtered.slice(0, cappedLimit).map((j) => this.toListItem(j)),

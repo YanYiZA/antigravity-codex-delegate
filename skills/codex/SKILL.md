@@ -36,10 +36,15 @@ description: >-
    - `Prompt` 中传入主控会话 ID 与参数（`cwd`、`prompt_file`、`result_file`、`title`、`brief`（1-2 句任务简介）、`model`、`sandbox`、`subagent_role`；续跑附加 `thread_id`）。
    - 派发完成后立刻结束当前回合，向用户说明任务名、模型、沙箱、结果文件路径及直达链接 `[进入子助手对话: <Role>](conversation://<conversationId>)`；需要可视化盯进度时可调用 `codex_dashboard` 打开侧栏「Codex 任务」面板。
 
-5. **验收与后续决策**
+5. **验收与失败/缓慢自动切换决策**
    - 收到 `codex-relay` 的 `RELAY_JSON` 通知后：
      - `ok: true`：需要依据报告继续编码或整合时，由主控 `read_file` 读取精简 `result_file`；仅供用户查阅时直接交付结果路径与子助手入口。
-     - `ok: false`：如实报告 `error`、`exit_code` 与 `log_file` 路径，由主控决定调整方案、切换模型或重试。
+     - `ok: false`：按失败类型分流处理：
+       - **欠费/额度耗尽**（`failure_kind: "billing_exhausted"`，或 `error` 含 `insufficient_quota`、`billing`、`credit`、`402`、余额不足/欠费）：**直接停止**，严禁换模型或休眠重试，立即向用户报告原因与 `log_file`。
+       - **模型缓慢/卡顿暂停或服务波动**（`stalled: true`、`failure_kind: "slow_or_stalled"` / `"relay_overloaded"`，或 `503`/`502`/`504`/`429`/超时）：
+         1. 从本轮 `codex_get_config` 返回的 `models` 列表中，排除本轮已卡顿/失败的模型以及 **`6.3astra`**（任何名称包含 `6.3astra` 的模型均不用于切换重试），自主改选另一个可用模型重新派发 `codex-relay`，并简短提示用户原模型因响应过慢已暂停、已切换至新模型。
+         2. 若排除本轮不可用模型与 `6.3astra` 后已无剩余可用模型：向用户说明当前所有备选模型均不可用，调用 `schedule` 工具设置 `DurationSeconds: 1800`（休眠 30 分钟），到点唤醒后再重置候选池重试一轮；若仍全部不可用则报告并停止。
+       - **其他非重试类错误**（参数/路径/权限/手动中止等）：如实报告 `error`、`exit_code` 与 `log_file` 路径，由主控决定调整方案或向用户确认。
 
 ## 参考资料
 

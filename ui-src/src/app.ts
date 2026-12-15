@@ -22,7 +22,7 @@ interface JobUsage {
 interface CodexJob {
   job_id: string;
   title: string;
-  status: 'running' | 'done' | 'failed' | 'cancelled' | 'timeout';
+  status: 'running' | 'done' | 'failed' | 'stalled' | 'cancelled' | 'timeout';
   cwd: string;
   model: string;
   sandbox: string;
@@ -38,6 +38,10 @@ interface CodexJob {
   elapsed_sec: number;
   exit_code: number | null;
   error: string | null;
+  failure_kind?: string | null;
+  health_score?: number;
+  reconnect_count?: number;
+  last_health_reason?: string | null;
   summary: string;
   readable_summary?: string;
   usage: JobUsage | null;
@@ -54,6 +58,7 @@ interface CodexConfig {
   default_model: string;
   default_sandbox: 'read-only' | 'workspace-write';
   default_timeout_sec: number;
+  stall_score_threshold: number;
   models: ModelOption[];
 }
 
@@ -99,6 +104,7 @@ const DEFAULT_CONFIG: CodexConfig = {
   default_model: 'gpt-6.2-sol',
   default_sandbox: 'read-only',
   default_timeout_sec: 1800,
+  stall_score_threshold: 30,
   models: [
     { id: 'gpt-6.2-sol', tier: '均衡/主力', hint: '常规代码调研、模块分析、功能实现与测试验证' },
   ],
@@ -172,6 +178,8 @@ function statusLabel(status: CodexJob['status']): string {
       return '运行中';
     case 'done':
       return '已完成';
+    case 'stalled':
+      return '缓慢暂停';
     case 'cancelled':
       return '已中止';
     case 'timeout':
@@ -295,6 +303,7 @@ function buildMainSignature(): string {
       id: j.job_id,
       status: j.status,
       elapsed: j.elapsed_sec,
+      health: j.health_score ?? 100,
       summary: j.summary,
       readable: j.readable_summary || '',
     })),
@@ -327,10 +336,12 @@ function applyConfig(cfg: unknown) {
   if (!cfg || typeof cfg !== 'object') return;
   const candidate = cfg as Partial<CodexConfig>;
   if (!candidate.default_model) return;
+  const rawStall = Number(candidate.stall_score_threshold);
   state.config = {
     default_model: candidate.default_model,
     default_sandbox: candidate.default_sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
     default_timeout_sec: Number(candidate.default_timeout_sec) || 1800,
+    stall_score_threshold: Number.isFinite(rawStall) ? Math.max(0, Math.min(80, Math.round(rawStall))) : 30,
     models: Array.isArray(candidate.models) ? candidate.models : [],
   };
   if (!state.showSettings) {
@@ -505,6 +516,7 @@ async function handleSaveSettings() {
         default_model: defaultModel,
         default_sandbox: state.configDraft.default_sandbox,
         default_timeout_sec: Number(state.configDraft.default_timeout_sec) || 1800,
+        stall_score_threshold: state.configDraft.stall_score_threshold,
         models: validModels,
       },
     });
@@ -529,6 +541,7 @@ function syncDraftFromDom() {
   const defaultModelEl = root.querySelector<HTMLInputElement>('[data-cfg="default_model"]');
   const defaultSandboxEl = root.querySelector<HTMLSelectElement>('[data-cfg="default_sandbox"]');
   const defaultTimeoutEl = root.querySelector<HTMLInputElement>('[data-cfg="default_timeout_sec"]');
+  const stallThresholdEl = root.querySelector<HTMLInputElement>('[data-cfg="stall_score_threshold"]');
 
   if (defaultModelEl) state.configDraft.default_model = defaultModelEl.value;
   if (defaultSandboxEl) {
@@ -537,6 +550,12 @@ function syncDraftFromDom() {
   }
   if (defaultTimeoutEl) {
     state.configDraft.default_timeout_sec = Number(defaultTimeoutEl.value) || 1800;
+  }
+  if (stallThresholdEl) {
+    const rawStall = Number(stallThresholdEl.value);
+    state.configDraft.stall_score_threshold = Number.isFinite(rawStall)
+      ? Math.max(0, Math.min(80, Math.round(rawStall)))
+      : 30;
   }
 
   const nextModels: ModelOption[] = [];
@@ -636,6 +655,10 @@ function renderSettingsPanel(): string {
           <label>默认超时（秒）</label>
           <input class="input" type="number" min="10" max="7200" data-cfg="default_timeout_sec" value="${escapeHtml(String(d.default_timeout_sec))}" />
         </div>
+        <div class="field">
+          <label>风控熔断分（默认 30，填 0 关闭）</label>
+          <input class="input" type="number" min="0" max="80" data-cfg="stall_score_threshold" value="${escapeHtml(String(d.stall_score_threshold))}" />
+        </div>
       </div>
 
       <div class="section-title">可选模型与难度分级清单</div>
@@ -668,7 +691,11 @@ function renderSettingsPanel(): string {
 
 function renderCard(job: CodexJob): string {
   const isRunning = job.status === 'running';
-  const isFailed = job.status === 'failed' || job.status === 'timeout' || job.status === 'cancelled';
+  const isFailed =
+    job.status === 'failed' ||
+    job.status === 'stalled' ||
+    job.status === 'timeout' ||
+    job.status === 'cancelled';
   const detail = state.expandedLogs.get(job.job_id);
   const cancelling = state.cancelling.has(job.job_id);
   const usageText =
@@ -764,6 +791,11 @@ function renderCard(job: CodexJob): string {
         <span>${escapeHtml(job.model)}</span>
         <span>${job.sandbox === 'workspace-write' ? '可写工作区' : '只读沙箱'}</span>
         <span>${escapeHtml(formatClock(job.started_at))}</span>
+        ${
+          typeof job.health_score === 'number' && (isRunning || job.health_score < 100)
+            ? `<span>健康 ${job.health_score}分</span>`
+            : ''
+        }
         ${usageText ? `<span>${escapeHtml(usageText)}</span>` : ''}
         ${
           subagentLabel

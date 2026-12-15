@@ -81,14 +81,23 @@ function formatFinal(job) {
     return {
       ok: true,
       job_id: job.job_id,
+      model: job.model || null,
       result_file: job.result_file,
       thread_id: job.thread_id,
       elapsed_sec: job.elapsed_sec,
     };
   }
+  const failureKind =
+    job.failure_kind || (job.status === 'stalled' ? 'slow_or_stalled' : null);
   return {
     ok: false,
+    stalled: job.status === 'stalled',
+    failure_kind: failureKind,
     job_id: job.job_id,
+    model: job.model || null,
+    thread_id: job.thread_id || null,
+    health_score: typeof job.health_score === 'number' ? job.health_score : null,
+    reconnect_count: job.reconnect_count || 0,
     exit_code: job.exit_code ?? -1,
     error: job.error || `任务状态异常: ${job.status}`,
     log_file: job.log_file,
@@ -111,6 +120,28 @@ function buildFinishedMarkdown(job, relayJson) {
     body.push('');
     body.push('> 💬 已将结果回报主控；你可以直接在这里让我展开解读完整结果，或基于当前上下文继续追问/修改。');
     return body.join('\n');
+  }
+
+  if (job.status === 'stalled') {
+    return [
+      `### ⏸️ Codex 模型响应缓慢，已自动暂停（耗时 ${relayJson.elapsed_sec ?? 0}s · 健康度 ${relayJson.health_score ?? '-'} 分）`,
+      `- **任务**：\`${job.title || job.job_id}\` ｜ **当前模型**：\`${job.model || '-'}\` ｜ **波动/重连次数**：\`${relayJson.reconnect_count ?? 0}\``,
+      `- **暂停原因**：${relayJson.error || '连续响应过慢或中转站波动'}`,
+      `- **日志文件**：\`${relayJson.log_file}\``,
+      '',
+      '> ⚠️ 已通知主控切换其他可用模型重新开启（自动避开故障模型与 `6.3astra`）。',
+    ].join('\n');
+  }
+
+  if (job.failure_kind === 'billing_exhausted') {
+    return [
+      `### 💳 Codex 账户欠费或额度不足，已停止任务（耗时 ${relayJson.elapsed_sec ?? 0}s）`,
+      `- **任务**：\`${job.title || job.job_id}\` ｜ **模型**：\`${job.model || '-'}\``,
+      `- **错误信息**：${relayJson.error || '额度不足/欠费'}`,
+      `- **日志文件**：\`${relayJson.log_file}\``,
+      '',
+      '> ⛔ 检测到账户欠费或配额耗尽，已通知主控直接停止（不自动换模型重试）。',
+    ].join('\n');
   }
 
   if (job.status === 'cancelled') {
@@ -230,6 +261,12 @@ async function runStreamWait() {
         const clock = formatClock(job.started_at, now);
         if (relayJson.ok) {
           console.log(`[${clock}] ✅ Codex 任务已完成 (${relayJson.elapsed_sec ?? 0}s)`);
+        } else if (job.status === 'stalled') {
+          console.log(
+            `[${clock}] ⏸️ 模型缓慢已暂停（健康度 ${relayJson.health_score ?? '-'} 分）：${relayJson.error || '中转站响应缓慢'}`,
+          );
+        } else if (job.failure_kind === 'billing_exhausted') {
+          console.log(`[${clock}] 💳 账户欠费/额度不足已停止：${relayJson.error || '请检查余额'}`);
         } else if (job.status === 'cancelled') {
           console.log(`[${clock}] ⏹️ Codex 任务已中止 (${relayJson.elapsed_sec ?? 0}s)`);
         } else {

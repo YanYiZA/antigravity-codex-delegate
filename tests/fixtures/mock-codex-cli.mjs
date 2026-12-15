@@ -27,6 +27,29 @@ process.stdin.on('end', async () => {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
   console.log(JSON.stringify({ type: 'turn.started' }));
 
+  if (prompt.includes('STALL_SCORE_TEST')) {
+    for (let i = 1; i <= 6; i += 1) {
+      console.log(
+        JSON.stringify({
+          type: 'error',
+          message: `Reconnecting... ${i}/5 (status_code=503, Our servers are currently overloaded)`,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 1400));
+    }
+    await new Promise((r) => setTimeout(r, 10000));
+  }
+
+  if (prompt.includes('BILLING_STOP_TEST')) {
+    console.log(
+      JSON.stringify({
+        type: 'turn.failed',
+        error: { message: 'insufficient_quota: 当前账户余额不足，请充值' },
+      }),
+    );
+    process.exit(1);
+  }
+
   if (prompt.includes('SLOW_CANCEL_TEST')) {
     console.log(
       JSON.stringify({

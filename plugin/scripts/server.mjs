@@ -225,6 +225,7 @@ const TOOLS = [
         default_model: { type: 'string' },
         default_sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
         default_timeout_sec: { type: 'number' },
+        stall_score_threshold: { type: 'number' },
         models: {
           type: 'array',
           items: {
