@@ -27,15 +27,39 @@ process.stdin.on('end', async () => {
   console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
   console.log(JSON.stringify({ type: 'turn.started' }));
 
+  if (prompt.includes('REVIEW_FALSE_POSITIVE_TEST')) {
+    for (let i = 1; i <= 3; i += 1) {
+      console.log(
+        JSON.stringify({
+          type: 'error',
+          message: `Reconnecting... ${i}/5 (status_code=503, transient)`,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 1300));
+    }
+    await new Promise((r) => setTimeout(r, 800));
+    console.log(
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          id: 'item_fp',
+          type: 'agent_message',
+          phase: 'commentary',
+          text: '已恢复连接，继续正常分析目标文件。',
+        },
+      }),
+    );
+  }
+
   if (prompt.includes('STALL_SCORE_TEST')) {
-    for (let i = 1; i <= 6; i += 1) {
+    for (let i = 1; i <= 4; i += 1) {
       console.log(
         JSON.stringify({
           type: 'error',
           message: `Reconnecting... ${i}/5 (status_code=503, Our servers are currently overloaded)`,
         }),
       );
-      await new Promise((r) => setTimeout(r, 1400));
+      await new Promise((r) => setTimeout(r, 1300));
     }
     await new Promise((r) => setTimeout(r, 10000));
   }

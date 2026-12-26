@@ -8,7 +8,7 @@ export function buildDefaultConfig() {
     default_model: defaultModel,
     default_sandbox: 'read-only',
     default_timeout_sec: 1800,
-    stall_score_threshold: 30,
+    health_review_threshold: 40,
     models: [
       {
         id: defaultModel,
@@ -67,21 +67,21 @@ export function normalizeConfig(raw, fallback = buildDefaultConfig()) {
     ? Math.max(10, Math.min(7200, Math.round(rawTimeout)))
     : fallback.default_timeout_sec;
 
-  const rawStall = Number(src.stall_score_threshold);
-  const fallbackStall = Number.isFinite(Number(fallback.stall_score_threshold))
-    ? Number(fallback.stall_score_threshold)
-    : 30;
-  const stallScoreThreshold = Number.isFinite(rawStall)
-    ? rawStall <= 0
+  const rawReview = Number(src.health_review_threshold);
+  const fallbackReview = Number.isFinite(Number(fallback.health_review_threshold))
+    ? Number(fallback.health_review_threshold)
+    : 40;
+  const healthReviewThreshold = Number.isFinite(rawReview)
+    ? rawReview <= 0
       ? 0
-      : Math.max(10, Math.min(80, Math.round(rawStall)))
-    : fallbackStall;
+      : Math.max(10, Math.min(80, Math.round(rawReview)))
+    : fallbackReview;
 
   return {
     default_model: defaultModel,
     default_sandbox: defaultSandbox,
     default_timeout_sec: defaultTimeoutSec,
-    stall_score_threshold: stallScoreThreshold,
+    health_review_threshold: healthReviewThreshold,
     models,
   };
 }

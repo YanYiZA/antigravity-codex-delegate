@@ -58,7 +58,7 @@ interface CodexConfig {
   default_model: string;
   default_sandbox: 'read-only' | 'workspace-write';
   default_timeout_sec: number;
-  stall_score_threshold: number;
+  health_review_threshold: number;
   models: ModelOption[];
 }
 
@@ -104,7 +104,7 @@ const DEFAULT_CONFIG: CodexConfig = {
   default_model: 'gpt-6.2-sol',
   default_sandbox: 'read-only',
   default_timeout_sec: 1800,
-  stall_score_threshold: 30,
+  health_review_threshold: 40,
   models: [
     { id: 'gpt-6.2-sol', tier: '均衡/主力', hint: '常规代码调研、模块分析、功能实现与测试验证' },
   ],
@@ -336,12 +336,12 @@ function applyConfig(cfg: unknown) {
   if (!cfg || typeof cfg !== 'object') return;
   const candidate = cfg as Partial<CodexConfig>;
   if (!candidate.default_model) return;
-  const rawStall = Number(candidate.stall_score_threshold);
+  const rawReview = Number(candidate.health_review_threshold);
   state.config = {
     default_model: candidate.default_model,
     default_sandbox: candidate.default_sandbox === 'workspace-write' ? 'workspace-write' : 'read-only',
     default_timeout_sec: Number(candidate.default_timeout_sec) || 1800,
-    stall_score_threshold: Number.isFinite(rawStall) ? Math.max(0, Math.min(80, Math.round(rawStall))) : 30,
+    health_review_threshold: Number.isFinite(rawReview) ? Math.max(0, Math.min(80, Math.round(rawReview))) : 40,
     models: Array.isArray(candidate.models) ? candidate.models : [],
   };
   if (!state.showSettings) {
@@ -516,7 +516,7 @@ async function handleSaveSettings() {
         default_model: defaultModel,
         default_sandbox: state.configDraft.default_sandbox,
         default_timeout_sec: Number(state.configDraft.default_timeout_sec) || 1800,
-        stall_score_threshold: state.configDraft.stall_score_threshold,
+        health_review_threshold: state.configDraft.health_review_threshold,
         models: validModels,
       },
     });
@@ -541,7 +541,7 @@ function syncDraftFromDom() {
   const defaultModelEl = root.querySelector<HTMLInputElement>('[data-cfg="default_model"]');
   const defaultSandboxEl = root.querySelector<HTMLSelectElement>('[data-cfg="default_sandbox"]');
   const defaultTimeoutEl = root.querySelector<HTMLInputElement>('[data-cfg="default_timeout_sec"]');
-  const stallThresholdEl = root.querySelector<HTMLInputElement>('[data-cfg="stall_score_threshold"]');
+  const reviewThresholdEl = root.querySelector<HTMLInputElement>('[data-cfg="health_review_threshold"]');
 
   if (defaultModelEl) state.configDraft.default_model = defaultModelEl.value;
   if (defaultSandboxEl) {
@@ -551,11 +551,11 @@ function syncDraftFromDom() {
   if (defaultTimeoutEl) {
     state.configDraft.default_timeout_sec = Number(defaultTimeoutEl.value) || 1800;
   }
-  if (stallThresholdEl) {
-    const rawStall = Number(stallThresholdEl.value);
-    state.configDraft.stall_score_threshold = Number.isFinite(rawStall)
-      ? Math.max(0, Math.min(80, Math.round(rawStall)))
-      : 30;
+  if (reviewThresholdEl) {
+    const rawReview = Number(reviewThresholdEl.value);
+    state.configDraft.health_review_threshold = Number.isFinite(rawReview)
+      ? Math.max(0, Math.min(80, Math.round(rawReview)))
+      : 40;
   }
 
   const nextModels: ModelOption[] = [];
@@ -656,8 +656,8 @@ function renderSettingsPanel(): string {
           <input class="input" type="number" min="10" max="7200" data-cfg="default_timeout_sec" value="${escapeHtml(String(d.default_timeout_sec))}" />
         </div>
         <div class="field">
-          <label>风控熔断分（默认 30，填 0 关闭）</label>
-          <input class="input" type="number" min="0" max="80" data-cfg="stall_score_threshold" value="${escapeHtml(String(d.stall_score_threshold))}" />
+          <label>健康分审核阈值（默认 40，填 0 关闭）</label>
+          <input class="input" type="number" min="0" max="80" data-cfg="health_review_threshold" value="${escapeHtml(String(d.health_review_threshold))}" />
         </div>
       </div>
 

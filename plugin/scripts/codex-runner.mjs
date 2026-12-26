@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 
 const ANSI_REGEX = /\x1B\[[0-?]*[ -/]*[@-~]/g;
 const DEFAULT_TIMEOUT_SEC = 1800;
+const REVIEW_COOLDOWN_MS = 300000;
 const BILLING_ERROR_REGEX =
   /insufficient_quota|exceeded your current quota|billing_hard_limit|payment required|credit balance|out of credits|quota exceeded|余额不足|欠费|\b402\b/i;
 const RETRY_SIGNAL_REGEX =
@@ -205,10 +206,10 @@ export function startCodexFromFile(store, params, configStore = null) {
   const fallbackModel = (cfg && cfg.default_model) || 'auto';
   const fallbackSandbox = (cfg && cfg.default_sandbox) || 'read-only';
   const fallbackTimeout = (cfg && cfg.default_timeout_sec) || DEFAULT_TIMEOUT_SEC;
-  const stallThreshold =
-    cfg && Number.isFinite(Number(cfg.stall_score_threshold))
-      ? Number(cfg.stall_score_threshold)
-      : 30;
+  const healthReviewThreshold =
+    cfg && Number.isFinite(Number(cfg.health_review_threshold))
+      ? Number(cfg.health_review_threshold)
+      : 40;
 
   const cwd = path.resolve(String(params.cwd || ''));
   const promptFile = path.resolve(String(params.prompt_file || ''));
@@ -292,12 +293,13 @@ export function startCodexFromFile(store, params, configStore = null) {
     let lastPersistedScore = 100;
     let reconnectCount = 0;
     let lastRetryPenaltyAtMs = 0;
-    let lastWorkAtMs = Date.now();
     let activeTurnStartedMs = null;
-    let firstItemInTurnMs = null;
+    let firstApiItemInTurnMs = null;
+    let turnCommandTimeMs = 0;
     let turnTimerPenalized = 0;
+    const pendingCommands = new Map();
+    let reviewCooldownUntilMs = 0;
     let lastHealthReason = null;
-    let warnedLowHealth = false;
 
     const child = spawn(spawnExec, spawnArgs, {
       cwd,
@@ -308,36 +310,45 @@ export function startCodexFromFile(store, params, configStore = null) {
     });
 
     store.registerProcess(job.job_id, child);
+    store.registerHealthControl(job.job_id, {
+      resetHealth: (nextScore = 80) => {
+        healthScore = nextScore;
+        lastPersistedScore = nextScore;
+        reviewCooldownUntilMs = Date.now() + REVIEW_COOLDOWN_MS;
+        lastHealthReason = null;
+      },
+    });
 
-    const triggerStallPause = (reason) => {
-      if (settled || stalled || billingDetected) return;
-      stalled = true;
-      stallReason = reason || lastHealthReason || '持续响应缓慢';
+    const triggerHealthReview = (reason) => {
+      if (settled || billingDetected || healthReviewThreshold <= 0) return;
+      const now = Date.now();
+      if (now < reviewCooldownUntilMs) return;
+      reviewCooldownUntilMs = now + REVIEW_COOLDOWN_MS;
       const scoreInt = Math.round(healthScore);
+      const displayReason = reason || lastHealthReason || '响应偏慢或波动';
+      const current = store.getJob(job.job_id);
+      const nextReviewSeq = ((current && current.review_seq) || 0) + 1;
       store.updateJob(job.job_id, {
-        status: 'stalled',
+        review_required: true,
+        review_seq: nextReviewSeq,
         health_score: scoreInt,
         reconnect_count: reconnectCount,
-        last_health_reason: stallReason,
-        failure_kind: 'slow_or_stalled',
-        summary: `响应缓慢已暂停（健康度 ${scoreInt} 分）`,
-        error: `模型 ${model} 响应缓慢/卡顿（健康度 ${scoreInt} 分：${stallReason}），已自动暂停`,
+        last_health_reason: displayReason,
       });
       store.appendEvent(
         job.job_id,
         'error',
-        `⏸️ 模型健康度降至 ${scoreInt} 分（${stallReason}），已自动暂停并通知主控切换模型`,
+        `🔍 健康度降至 ${scoreInt} 分（${displayReason}），已唤醒助手检查日志确认是否误报`,
         false,
       );
       store.appendRawLog(
         job.job_id,
-        `STALL_PAUSE score=${scoreInt} reconnects=${reconnectCount} reason=${stallReason}`,
+        `HEALTH_REVIEW score=${scoreInt} reconnects=${reconnectCount} reason=${displayReason}`,
       );
-      killProcessTree(child.pid);
     };
 
     const applyHealthDelta = (delta, reason = null) => {
-      if (settled || stalled || timedOut) return;
+      if (settled || timedOut) return;
       healthScore = Math.max(0, Math.min(100, healthScore + delta));
       const nextRounded = Math.round(healthScore);
       if (delta < 0 && reason) {
@@ -345,25 +356,9 @@ export function startCodexFromFile(store, params, configStore = null) {
       }
 
       if (
-        stallThreshold > 0 &&
-        !warnedLowHealth &&
-        delta < 0 &&
-        nextRounded >= stallThreshold &&
-        nextRounded <= Math.min(55, stallThreshold + 25)
-      ) {
-        warnedLowHealth = true;
-        store.appendEvent(
-          job.job_id,
-          'error',
-          `⚠️ 模型响应较慢，健康度降至 ${nextRounded} 分（${reason || '响应偏慢'}），低于 ${stallThreshold} 分将自动暂停并建议切换模型`,
-          false,
-        );
-      }
-
-      if (
         Math.abs(nextRounded - lastPersistedScore) >= 5 ||
         delta <= -10 ||
-        (stallThreshold > 0 && healthScore < stallThreshold)
+        (healthReviewThreshold > 0 && healthScore < healthReviewThreshold)
       ) {
         lastPersistedScore = nextRounded;
         store.updateJob(job.job_id, {
@@ -373,8 +368,8 @@ export function startCodexFromFile(store, params, configStore = null) {
         });
       }
 
-      if (stallThreshold > 0 && !billingDetected && healthScore < stallThreshold) {
-        triggerStallPause(reason);
+      if (healthReviewThreshold > 0 && !billingDetected && healthScore < healthReviewThreshold) {
+        triggerHealthReview(reason);
       }
     };
 
@@ -386,18 +381,19 @@ export function startCodexFromFile(store, params, configStore = null) {
       applyHealthDelta(-25, `${label}（累计 ${reconnectCount} 次）`);
     };
 
-    const healthTimer = setInterval(() => {
-      if (settled || stalled || timedOut || billingDetected) return;
-      const noWorkSec = (Date.now() - lastWorkAtMs) / 1000;
-      if (noWorkSec <= 25) return;
-      const penalty = noWorkSec > 75 ? 5 : 2.5;
-      if (activeTurnStartedMs) turnTimerPenalized += penalty;
-      const stageTag =
-        activeTurnStartedMs && !firstItemInTurnMs ? '首字等待中' : '无实质进展';
-      applyHealthDelta(-penalty, `连续 ${Math.round(noWorkSec)}s ${stageTag}`);
+    // 仅在等待 API 首字输出且未执行本地命令时采样，避免本地长命令/静默期误报
+    const ttftTimer = setInterval(() => {
+      if (settled || timedOut || billingDetected || healthReviewThreshold <= 0) return;
+      if (!activeTurnStartedMs || firstApiItemInTurnMs || pendingCommands.size > 0) return;
+      if (turnTimerPenalized >= 25) return;
+      const apiWaitSec = (Date.now() - activeTurnStartedMs - turnCommandTimeMs) / 1000;
+      if (apiWaitSec <= 30) return;
+      const stepPenalty = Math.min(3, 25 - turnTimerPenalized);
+      turnTimerPenalized += stepPenalty;
+      applyHealthDelta(-stepPenalty, `API 首字等待 ${Math.round(apiWaitSec)}s`);
     }, 5000);
-    if (typeof healthTimer.unref === 'function') {
-      healthTimer.unref();
+    if (typeof ttftTimer.unref === 'function') {
+      ttftTimer.unref();
     }
 
     const timer = setTimeout(() => {
@@ -427,27 +423,45 @@ export function startCodexFromFile(store, params, configStore = null) {
 
       if (evt.type === 'turn.started') {
         activeTurnStartedMs = Date.now();
-        firstItemInTurnMs = null;
+        firstApiItemInTurnMs = null;
+        turnCommandTimeMs = 0;
         turnTimerPenalized = 0;
+        pendingCommands.clear();
         store.appendEvent(job.job_id, 'turn', 'Codex 开始推理与执行');
         return;
       }
 
       if (evt.type === 'item.started' || evt.type === 'item.completed') {
         const phase = evt.type === 'item.started' ? 'started' : 'completed';
+        if (evt.item && evt.item.type === 'command_execution') {
+          const cmdKey = evt.item.id || 'default_cmd';
+          if (phase === 'started') {
+            pendingCommands.set(cmdKey, Date.now());
+          } else {
+            const startedAt = pendingCommands.get(cmdKey);
+            if (startedAt) {
+              turnCommandTimeMs += Math.max(0, Date.now() - startedAt);
+              pendingCommands.delete(cmdKey);
+            }
+          }
+        }
+
         const info = summarizeItem(evt.item, phase);
         if (info) {
-          if (!info.errorText && activeTurnStartedMs && !firstItemInTurnMs) {
-            firstItemInTurnMs = Date.now();
-            const ttftSec = (firstItemInTurnMs - activeTurnStartedMs) / 1000;
-            if (ttftSec > 25) {
-              const targetPenalty = Math.min(25, (ttftSec - 25) * 0.5);
+          if (!info.errorText && activeTurnStartedMs && !firstApiItemInTurnMs) {
+            firstApiItemInTurnMs = Date.now();
+            const apiTtftSec = Math.max(
+              0,
+              (firstApiItemInTurnMs - activeTurnStartedMs - turnCommandTimeMs) / 1000,
+            );
+            if (apiTtftSec > 30) {
+              const targetPenalty = Math.min(25, (apiTtftSec - 30) * 0.5);
               const extraPenalty = Math.max(0, targetPenalty - turnTimerPenalized);
               if (extraPenalty > 0) {
                 turnTimerPenalized += extraPenalty;
-                applyHealthDelta(-extraPenalty, `首字耗时 ${Math.round(ttftSec)}s`);
+                applyHealthDelta(-extraPenalty, `API 首字耗时 ${Math.round(apiTtftSec)}s`);
               } else {
-                lastHealthReason = `首字耗时 ${Math.round(ttftSec)}s`;
+                lastHealthReason = `API 首字耗时 ${Math.round(apiTtftSec)}s`;
               }
             }
           }
@@ -466,7 +480,6 @@ export function startCodexFromFile(store, params, configStore = null) {
               applyHealthDelta(-15, truncate(info.errorText, 80));
             }
           } else if (info.kind === 'file' || info.kind === 'message') {
-            lastWorkAtMs = Date.now();
             applyHealthDelta(15, null);
           } else if (
             info.kind === 'progress' ||
@@ -474,10 +487,9 @@ export function startCodexFromFile(store, params, configStore = null) {
             info.kind === 'tool' ||
             info.kind === 'command'
           ) {
-            lastWorkAtMs = Date.now();
             applyHealthDelta(phase === 'completed' ? 10 : 5, null);
           } else if (info.kind === 'reasoning') {
-            applyHealthDelta(4, null);
+            applyHealthDelta(6, null);
           }
 
           store.appendEvent(
@@ -492,29 +504,36 @@ export function startCodexFromFile(store, params, configStore = null) {
       }
 
       if (evt.type === 'turn.completed') {
-        const turnSec = activeTurnStartedMs ? (Date.now() - activeTurnStartedMs) / 1000 : 0;
+        const now = Date.now();
+        for (const cmdStart of pendingCommands.values()) {
+          turnCommandTimeMs += Math.max(0, now - cmdStart);
+        }
+        pendingCommands.clear();
+        const totalTurnMs = activeTurnStartedMs ? now - activeTurnStartedMs : 0;
+        const apiTurnSec = Math.max(1, (totalTurnMs - turnCommandTimeMs) / 1000);
         activeTurnStartedMs = null;
-        firstItemInTurnMs = null;
+        firstApiItemInTurnMs = null;
+        turnCommandTimeMs = 0;
         turnTimerPenalized = 0;
-        lastWorkAtMs = Date.now();
+
         if (evt.usage) {
           store.updateJob(job.job_id, { usage: evt.usage });
         }
         store.appendEvent(job.job_id, 'info', '回合完成');
         const outTokens = Number(evt.usage?.output_tokens || 0);
-        const tps = outTokens > 0 && turnSec >= 15 ? outTokens / turnSec : null;
+        const tps = outTokens > 0 && apiTurnSec >= 15 ? outTokens / apiTurnSec : null;
         if (tps !== null && tps <= 3) {
           applyHealthDelta(
             -25,
-            `单条耗时 ${Math.round(turnSec)}s，生成速率仅 ${tps.toFixed(1)} t/s`,
+            `API 生成速率仅 ${tps.toFixed(1)} t/s（单条 ${Math.round(apiTurnSec)}s）`,
           );
-        } else if (tps !== null && tps < 8 && turnSec > 35) {
+        } else if (tps !== null && tps < 8 && apiTurnSec > 35) {
           applyHealthDelta(
             -15,
-            `单条耗时 ${Math.round(turnSec)}s，速率偏低 (${tps.toFixed(1)} t/s)`,
+            `API 速率偏低 ${tps.toFixed(1)} t/s（单条 ${Math.round(apiTurnSec)}s）`,
           );
-        } else if (turnSec > 60) {
-          applyHealthDelta(-12, `单条耗时过长 (${Math.round(turnSec)}s)`);
+        } else if (apiTurnSec > 75) {
+          applyHealthDelta(-12, `API 单条耗时 ${Math.round(apiTurnSec)}s`);
         } else {
           applyHealthDelta(15, null);
         }
@@ -523,8 +542,10 @@ export function startCodexFromFile(store, params, configStore = null) {
 
       if (evt.type === 'turn.failed') {
         activeTurnStartedMs = null;
-        firstItemInTurnMs = null;
+        firstApiItemInTurnMs = null;
+        turnCommandTimeMs = 0;
         turnTimerPenalized = 0;
+        pendingCommands.clear();
         const msg = (evt.error && evt.error.message) || evt.message || 'Codex 回合执行失败';
         errorMessages.push(msg);
         store.appendEvent(job.job_id, 'error', truncate(msg, 180));
@@ -603,29 +624,32 @@ export function startCodexFromFile(store, params, configStore = null) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      clearInterval(healthTimer);
+      clearInterval(ttftTimer);
       store.unregisterProcess(job.job_id);
 
       if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
       if (stderrBuf.trim()) handleStderrLine(stderrBuf);
 
       const current = store.getJob(job.job_id);
+      const wasStalled = current && current.status === 'stalled';
       const wasCancelled = current && current.status === 'cancelled';
       const finishedAt = new Date().toISOString();
       const scoreInt = Math.round(healthScore);
 
-      if (stalled) {
-        const errMsg = `模型 ${model} 响应缓慢/卡顿（健康度 ${scoreInt} 分：${stallReason}），已自动暂停`;
+      if (wasStalled) {
+        const errMsg =
+          (current && current.error) ||
+          `模型 ${model} 经助手核查日志确认缓慢/波动，已暂停`;
         const updated = store.updateJob(job.job_id, {
           status: 'stalled',
           finished_at: finishedAt,
           exit_code: exitCode,
+          review_required: false,
           health_score: scoreInt,
           reconnect_count: reconnectCount,
-          last_health_reason: stallReason,
           failure_kind: 'slow_or_stalled',
           error: errMsg,
-          summary: `响应缓慢已暂停（健康度 ${scoreInt} 分）`,
+          summary: (current && current.summary) || '助手确认响应异常，已暂停',
         });
         resolve({
           ok: false,
@@ -729,6 +753,7 @@ export function startCodexFromFile(store, params, configStore = null) {
           status: 'done',
           finished_at: finishedAt,
           exit_code: 0,
+          review_required: false,
           health_score: scoreInt,
           reconnect_count: reconnectCount,
           summary: '任务已完成',
@@ -753,6 +778,7 @@ export function startCodexFromFile(store, params, configStore = null) {
         status: 'failed',
         finished_at: finishedAt,
         exit_code: exitCode,
+        review_required: false,
         health_score: scoreInt,
         reconnect_count: reconnectCount,
         failure_kind: failureKind,
@@ -797,7 +823,7 @@ export async function runCodexFromFile(store, params, configStore = null) {
   return await started.completion;
 }
 
-export function cancelCodexJob(store, jobId) {
+export function cancelCodexJob(store, jobId, reason = 'user') {
   const job = store.getJob(jobId);
   if (!job) {
     return { ok: false, error: `未找到任务: ${jobId}` };
@@ -806,12 +832,21 @@ export function cancelCodexJob(store, jobId) {
     return { ok: false, error: `任务当前状态为 ${job.status}，无需中止`, job_id: jobId };
   }
 
+  const isModelSlow = reason === 'model_slow';
   store.updateJob(jobId, {
-    status: 'cancelled',
-    summary: '正在中止任务...',
-    error: '任务已被手动中止',
+    status: isModelSlow ? 'stalled' : 'cancelled',
+    review_required: false,
+    failure_kind: isModelSlow ? 'slow_or_stalled' : 'cancelled',
+    summary: isModelSlow ? '助手确认响应异常，已暂停' : '正在中止任务...',
+    error: isModelSlow
+      ? `模型 ${job.model} 经助手核查日志确认缓慢/卡顿，已暂停`
+      : '任务已被手动中止',
   });
-  store.appendEvent(jobId, 'error', '收到中止指令，正在结束进程树');
+  store.appendEvent(
+    jobId,
+    'error',
+    isModelSlow ? '⏸️ 助手核查日志后确认模型卡慢，正在暂停进程并通知主控切换模型' : '收到中止指令，正在结束进程树',
+  );
 
   const child = store.getProcess(jobId);
   const pid = (child && child.pid) || job.pid;
@@ -822,6 +857,6 @@ export function cancelCodexJob(store, jobId) {
     job_id: jobId,
     pid,
     killed,
-    status: 'cancelled',
+    status: isModelSlow ? 'stalled' : 'cancelled',
   };
 }

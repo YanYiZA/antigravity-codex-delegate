@@ -35,6 +35,7 @@ export class JobStore {
     this.jobsDir = dirs.jobsDir;
     this.jobs = new Map();
     this.processes = new Map();
+    this.healthControls = new Map();
     this.loadFromDisk();
   }
 
@@ -129,6 +130,8 @@ export class JobStore {
       failure_kind: null,
       health_score: 100,
       reconnect_count: 0,
+      review_required: false,
+      review_seq: 0,
       last_health_reason: null,
       summary: '正在启动 Codex...',
       readable_summary: '',
@@ -255,6 +258,25 @@ export class JobStore {
 
   unregisterProcess(jobId) {
     this.processes.delete(jobId);
+    this.healthControls.delete(jobId);
+  }
+
+  registerHealthControl(jobId, control) {
+    this.healthControls.set(jobId, control);
+  }
+
+  ackHealthReview(jobId, resetScore = 80) {
+    const job = this.jobs.get(jobId);
+    if (!job) return null;
+    const ctrl = this.healthControls.get(jobId);
+    if (ctrl && typeof ctrl.resetHealth === 'function') {
+      ctrl.resetHealth(resetScore);
+    }
+    return this.updateJob(jobId, {
+      review_required: false,
+      health_score: resetScore,
+      last_health_reason: null,
+    });
   }
 
   toListItem(rawJob) {
@@ -292,6 +314,7 @@ export class JobStore {
       failure_kind: job.failure_kind || null,
       health_score: typeof job.health_score === 'number' ? job.health_score : 100,
       reconnect_count: job.reconnect_count || 0,
+      review_required: Boolean(job.review_required),
       last_health_reason: job.last_health_reason || null,
       summary: job.summary,
       readable_summary: readableSummary,

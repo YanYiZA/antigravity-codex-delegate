@@ -21,12 +21,15 @@ const slowPromptFile = path.join(tmpRoot, 'slow_prompt.md');
 const slowResultFile = path.join(tmpRoot, 'slow_result.md');
 const stallPromptFile = path.join(tmpRoot, 'stall_prompt.md');
 const stallResultFile = path.join(tmpRoot, 'stall_result.md');
+const reviewPromptFile = path.join(tmpRoot, 'review_prompt.md');
+const reviewResultFile = path.join(tmpRoot, 'review_result.md');
 const billingPromptFile = path.join(tmpRoot, 'billing_prompt.md');
 const billingResultFile = path.join(tmpRoot, 'billing_result.md');
 
 fs.writeFileSync(promptFile, '检查 README.md 并在最后一行输出 INTEGRATION_VERIFY_OK。', 'utf8');
 fs.writeFileSync(slowPromptFile, 'SLOW_CANCEL_TEST 请长时间等待以便测试中止流程。', 'utf8');
 fs.writeFileSync(stallPromptFile, 'STALL_SCORE_TEST 模拟中转站连续 503 波动导致健康度跌破阈值。', 'utf8');
+fs.writeFileSync(reviewPromptFile, 'REVIEW_FALSE_POSITIVE_TEST 模拟短暂波动后继续正常推进。', 'utf8');
 fs.writeFileSync(billingPromptFile, 'BILLING_STOP_TEST 模拟账户余额不足。', 'utf8');
 
 const codexBin =
@@ -106,6 +109,7 @@ try {
     'codex_jobs',
     'codex_log',
     'codex_cancel',
+    'codex_ack_review',
     'codex_get_config',
     'codex_save_config',
   ]) {
@@ -127,7 +131,7 @@ try {
       default_model: 'gpt-6.2-sol',
       default_sandbox: 'read-only',
       default_timeout_sec: 1200,
-      stall_score_threshold: 30,
+      health_review_threshold: 40,
       models: [
         { id: 'gpt-6.2-sol', tier: '主力', hint: '复杂任务' },
         { id: 'gpt-6-luna', tier: '轻量', hint: '快速调研' },
@@ -137,7 +141,7 @@ try {
   const savedCfg = JSON.parse(saveCfgRes.content[0].text);
   assert.equal(savedCfg.ok, true);
   assert.equal(savedCfg.config.default_model, 'gpt-6.2-sol');
-  assert.equal(savedCfg.config.stall_score_threshold, 30);
+  assert.equal(savedCfg.config.health_review_threshold, 40);
   assert.equal(savedCfg.config.models.length, 2);
   console.log('[PASS] MCP protocol, tools, UI resource, and config save');
 
@@ -194,34 +198,80 @@ try {
   assert.ok(cancelOut.includes('已中止'));
   console.log('[PASS] live codex_cancel + stream cancellation output');
 
-  // 4. Health-score stall auto-pause + billing stop (mock CLI only)
+  // 4. Health-review false-positive resume + confirmed stall + billing stop (mock CLI only)
   if (process.env.CODEX_E2E_REAL !== '1') {
+    // 4a. 误报恢复：健康分跌破阈值唤醒助手，核查日志后 codex_ack_review 续跑至完成
+    const reviewStart = await rpc('tools/call', {
+      name: 'codex_start_file',
+      arguments: {
+        cwd: workDir,
+        prompt_file: reviewPromptFile,
+        result_file: reviewResultFile,
+        title: '误报核查恢复测试',
+        model: 'gpt-6-luna',
+        sandbox: 'read-only',
+      },
+    });
+    const reviewStarted = JSON.parse(reviewStart.content[0].text);
+    const reviewOut = await runCommandString(reviewStarted.stream_cmd);
+    const reviewMatch = reviewOut.match(/REVIEW_HEALTH_JSON:\s*(\{.*\})/);
+    assert.ok(reviewMatch, 'expected REVIEW_HEALTH_JSON wakeup');
+    const reviewPayload = JSON.parse(reviewMatch[1]);
+    assert.equal(reviewPayload.action, 'review_health');
+    assert.ok(reviewPayload.health_score < 40);
+
+    const reviewLog = await rpc('tools/call', {
+      name: 'codex_log',
+      arguments: { job_id: reviewStarted.job_id },
+    });
+    assert.equal(reviewLog.structuredContent.job.status, 'running');
+
+    const ackRes = await rpc('tools/call', {
+      name: 'codex_ack_review',
+      arguments: { job_id: reviewStarted.job_id },
+    });
+    const ackPayload = ackRes.structuredContent;
+    assert.equal(ackPayload.ok, true);
+    assert.equal(ackPayload.already_finished, false);
+    assert.ok(ackPayload.stream_cmd.includes('--since-seq='));
+
+    const resumedOut = await runCommandString(ackPayload.stream_cmd);
+    const resumedRelay = JSON.parse(resumedOut.match(/RELAY_JSON:\s*(\{.*\})/)[1]);
+    assert.equal(resumedRelay.ok, true);
+    assert.ok(fs.readFileSync(reviewResultFile, 'utf8').includes('INTEGRATION_VERIFY_OK'));
+    console.log('[PASS] health review false-positive ack and resume');
+
+    // 4b. 核查确认卡慢：唤醒助手后调用 codex_cancel(reason='model_slow') 标为 stalled
     const stallStart = await rpc('tools/call', {
       name: 'codex_start_file',
       arguments: {
         cwd: workDir,
         prompt_file: stallPromptFile,
         result_file: stallResultFile,
-        title: '风控熔断测试',
+        title: '核查确认卡慢测试',
         model: 'gpt-6-luna',
         sandbox: 'read-only',
       },
     });
     const stallStarted = JSON.parse(stallStart.content[0].text);
     const stallOut = await runCommandString(stallStarted.stream_cmd);
-    const stallRelay = JSON.parse(stallOut.match(/RELAY_JSON:\s*(\{.*\})/)[1]);
-    assert.equal(stallRelay.ok, false);
-    assert.equal(stallRelay.stalled, true);
-    assert.equal(stallRelay.failure_kind, 'slow_or_stalled');
-    assert.ok(stallRelay.health_score < 30);
-    assert.ok(stallOut.includes('模型缓慢已暂停'));
+    assert.ok(stallOut.includes('REVIEW_HEALTH_JSON:'));
+
+    const slowCancelRes = await rpc('tools/call', {
+      name: 'codex_cancel',
+      arguments: { job_id: stallStarted.job_id, reason: 'model_slow' },
+    });
+    const slowCancel = JSON.parse(slowCancelRes.content[0].text);
+    assert.equal(slowCancel.ok, true);
+    assert.equal(slowCancel.status, 'stalled');
 
     const stallLogRes = await rpc('tools/call', {
       name: 'codex_log',
       arguments: { job_id: stallStarted.job_id },
     });
     assert.equal(stallLogRes.structuredContent.job.status, 'stalled');
-    console.log('[PASS] composite risk-score stall auto-pause');
+    assert.equal(stallLogRes.structuredContent.job.failure_kind, 'slow_or_stalled');
+    console.log('[PASS] health review confirmed slow -> stalled');
 
     const billingStart = await rpc('tools/call', {
       name: 'codex_start_file',

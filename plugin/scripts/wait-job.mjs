@@ -33,6 +33,8 @@ function parseArgs(argv) {
     else if (arg.startsWith('--job-id=')) out.jobId = arg.slice('--job-id='.length);
     else if (arg.startsWith('--interval-ms=')) out.intervalMs = Number(arg.slice('--interval-ms='.length));
     else if (arg.startsWith('--mode=')) out.mode = arg.slice('--mode='.length);
+    else if (arg.startsWith('--since-seq=')) out.sinceSeq = Number(arg.slice('--since-seq='.length));
+    else if (arg === '--no-header') out.noHeader = true;
   }
   return out;
 }
@@ -124,9 +126,9 @@ function buildFinishedMarkdown(job, relayJson) {
 
   if (job.status === 'stalled') {
     return [
-      `### ⏸️ Codex 模型响应缓慢，已自动暂停（耗时 ${relayJson.elapsed_sec ?? 0}s · 健康度 ${relayJson.health_score ?? '-'} 分）`,
+      `### ⏸️ Codex 模型响应异常，已自动暂停（耗时 ${relayJson.elapsed_sec ?? 0}s）`,
       `- **任务**：\`${job.title || job.job_id}\` ｜ **当前模型**：\`${job.model || '-'}\` ｜ **波动/重连次数**：\`${relayJson.reconnect_count ?? 0}\``,
-      `- **暂停原因**：${relayJson.error || '连续响应过慢或中转站波动'}`,
+      `- **暂停原因**：${relayJson.error || '连续无响应或 503 波动'}`,
       `- **日志文件**：\`${relayJson.log_file}\``,
       '',
       '> ⚠️ 已通知主控切换其他可用模型重新开启（自动避开故障模型与 `6.3astra`）。',
@@ -173,7 +175,7 @@ function buildFinishedMarkdown(job, relayJson) {
   return body.join('\n');
 }
 
-const { dataDir, jobId, intervalMs, mode } = parseArgs(process.argv.slice(2));
+const { dataDir, jobId, intervalMs, mode, sinceSeq, noHeader } = parseArgs(process.argv.slice(2));
 if (!dataDir || !jobId) {
   console.log(JSON.stringify({ ok: false, error: '缺少 --data-dir 或 --job-id 参数' }));
   process.exit(1);
@@ -223,8 +225,8 @@ async function runBlockingWait() {
 }
 
 async function runStreamWait() {
-  let printedHeader = false;
-  let lastSeq = 0;
+  let printedHeader = Boolean(noHeader);
+  let lastSeq = Number.isFinite(sinceSeq) && sinceSeq > 0 ? sinceSeq : 0;
   let lastOutputMs = Date.now();
 
   while (true) {
@@ -263,7 +265,7 @@ async function runStreamWait() {
           console.log(`[${clock}] ✅ Codex 任务已完成 (${relayJson.elapsed_sec ?? 0}s)`);
         } else if (job.status === 'stalled') {
           console.log(
-            `[${clock}] ⏸️ 模型缓慢已暂停（健康度 ${relayJson.health_score ?? '-'} 分）：${relayJson.error || '中转站响应缓慢'}`,
+            `[${clock}] ⏸️ 模型缓慢已暂停：${relayJson.error || '连续无响应或 503 波动'}`,
           );
         } else if (job.failure_kind === 'billing_exhausted') {
           console.log(`[${clock}] 💳 账户欠费/额度不足已停止：${relayJson.error || '请检查余额'}`);
@@ -275,6 +277,25 @@ async function runStreamWait() {
         console.log('---');
         console.log(`RELAY_JSON: ${JSON.stringify(relayJson)}`);
         console.log(`DISPLAY_MD:\n${buildFinishedMarkdown(job, relayJson)}`);
+        process.exit(0);
+      }
+
+      if (job.review_required) {
+        const clock = formatClock(job.started_at, now);
+        const reviewPayload = {
+          action: 'review_health',
+          job_id: job.job_id,
+          model: job.model || null,
+          health_score: typeof job.health_score === 'number' ? job.health_score : null,
+          reconnect_count: job.reconnect_count || 0,
+          reason: job.last_health_reason || '响应偏慢或波动',
+          elapsed_sec: liveElapsedSec(job),
+        };
+        console.log(
+          `[${clock}] 🔍 健康度降至 ${reviewPayload.health_score ?? '-'} 分（${reviewPayload.reason}），暂停流式等待并唤醒助手核查日志`,
+        );
+        console.log('---');
+        console.log(`REVIEW_HEALTH_JSON: ${JSON.stringify(reviewPayload)}`);
         process.exit(0);
       }
 

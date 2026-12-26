@@ -177,12 +177,35 @@ const TOOLS = [
       type: 'object',
       properties: {
         job_id: { type: 'string', description: '要中止的任务 ID' },
+        reason: {
+          type: 'string',
+          enum: ['user', 'model_slow'],
+          description: '可选，中止原因；助手核查日志确认卡慢时传 model_slow',
+        },
       },
       required: ['job_id'],
     },
     _meta: {
       ui: {
         visibility: ['model', 'app'],
+      },
+    },
+  },
+  {
+    name: 'codex_ack_review',
+    title: '确认健康分告警为误报并恢复监听',
+    description:
+      '当传话助手检查 codex_log 后确认任务仍在正常推进时调用：重置健康分并生成续接 stream_cmd，不打断正在运行的 Codex。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: '任务 ID' },
+      },
+      required: ['job_id'],
+    },
+    _meta: {
+      ui: {
+        visibility: ['model'],
       },
     },
   },
@@ -225,7 +248,7 @@ const TOOLS = [
         default_model: { type: 'string' },
         default_sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
         default_timeout_sec: { type: 'number' },
-        stall_score_threshold: { type: 'number' },
+        stall_idle_sec: { type: 'number' },
         models: {
           type: 'array',
           items: {
@@ -380,11 +403,79 @@ async function callTool(name, args = {}) {
   }
 
   if (name === 'codex_cancel') {
-    const res = cancelCodexJob(store, String(args.job_id || '').trim());
+    const res = cancelCodexJob(
+      store,
+      String(args.job_id || '').trim(),
+      args.reason === 'model_slow' ? 'model_slow' : 'user',
+    );
     return {
       content: [{ type: 'text', text: JSON.stringify(res) }],
       structuredContent: res,
       isError: !res.ok,
+    };
+  }
+
+  if (name === 'codex_ack_review') {
+    const jobId = String(args.job_id || '').trim();
+    const existing = store.getJob(jobId);
+    if (!existing) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `未找到任务: ${jobId}` }) }],
+        isError: true,
+      };
+    }
+    if (existing.status !== 'running') {
+      const finishedPayload = {
+        ok: true,
+        already_finished: true,
+        job_id: existing.job_id,
+        status: existing.status,
+        relay_json:
+          existing.status === 'done'
+            ? {
+                ok: true,
+                job_id: existing.job_id,
+                model: existing.model || null,
+                result_file: existing.result_file,
+                thread_id: existing.thread_id,
+                elapsed_sec: existing.elapsed_sec,
+              }
+            : {
+                ok: false,
+                stalled: existing.status === 'stalled',
+                failure_kind: existing.failure_kind || null,
+                job_id: existing.job_id,
+                model: existing.model || null,
+                thread_id: existing.thread_id || null,
+                error: existing.error || `任务状态异常: ${existing.status}`,
+                log_file: existing.log_file,
+                elapsed_sec: existing.elapsed_sec ?? 0,
+              },
+      };
+      return {
+        content: [{ type: 'text', text: JSON.stringify(finishedPayload) }],
+        structuredContent: finishedPayload,
+      };
+    }
+    const job = store.ackHealthReview(jobId, 80);
+    const waitScript = path.join(__dirname, 'wait-job.mjs');
+    const resumeCmd = buildNodeScriptCmd(process.execPath, waitScript, [
+      `--data-dir=${store.dataDir}`,
+      `--job-id=${job.job_id}`,
+      '--mode=stream',
+      `--since-seq=${job.event_seq || 0}`,
+      '--no-header',
+    ]);
+    const ackPayload = {
+      ok: true,
+      already_finished: false,
+      job_id: job.job_id,
+      health_score: 80,
+      stream_cmd: resumeCmd,
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(ackPayload) }],
+      structuredContent: ackPayload,
     };
   }
 
